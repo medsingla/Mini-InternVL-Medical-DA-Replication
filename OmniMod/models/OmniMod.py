@@ -1,0 +1,193 @@
+import logging
+import random
+import os
+import torch
+from torch.cuda.amp import autocast as autocast
+import torch.nn as nn
+from OmniMod.common.registry import registry
+from OmniMod.models.base_model import disabled_train
+from OmniMod.models.OmniMod_base import OmniModBase
+
+IMG_DIM_VIT_LLAMA = 2048 #2048 # 2048 for 3.2 1B | 4096 for Llama 3.1 8B
+
+@registry.register_model("OmniMod")
+class OmniMod(OmniModBase):
+    PRETRAINED_MODEL_CONFIG_DICT = {
+        "pretrain": "configs/models/OmniMod.yaml",
+    }
+
+    def __init__(
+            self,
+            vision_model="videomae",
+            audio_model="whisper",
+            img_size=448,
+            drop_path_rate=0,
+            use_grad_checkpoint=False,
+            precision="fp16",
+            freeze_vision=True,
+            freeze_audio=True,
+            language_model="",
+            prompt_template='[INST] {} [/INST]',
+            max_txt_len=300,
+            end_sym='\n',
+            bits=8,
+            lora_r=64,
+            lora_target_modules=["q_proj", "v_proj"],
+            lora_alpha=16,
+            lora_dropout=0.05,
+            chat_template=False,
+            use_grad_checkpoint_llm=False,
+            max_context_len=3800,
+            low_resource=False,
+            device_8bit=0,
+            use_coconut=False,
+            use_multimodal_coconut=False,
+            num_latent_thoughts=0,
+            coconut_discount_rate=1.0,
+            mu=0.3, # Weight auxiliary loss
+
+    ):
+        super().__init__(
+            vision_model=vision_model,
+            audio_model=audio_model,
+            img_size=img_size,
+            drop_path_rate=drop_path_rate,
+            use_grad_checkpoint=use_grad_checkpoint,
+            precision=precision,
+            freeze_vision=freeze_vision,
+            freeze_audio=freeze_audio,
+            language_model=language_model,
+            max_txt_len=max_txt_len,
+            max_context_len=max_context_len,
+            end_sym=end_sym,
+            prompt_template=prompt_template,
+            low_resource=low_resource,
+            device_8bit=device_8bit,
+            bits=bits,
+            lora_r=lora_r,
+            lora_target_modules=lora_target_modules,
+            lora_alpha=lora_alpha,
+            lora_dropout=lora_dropout,
+            use_coconut=use_coconut,
+            use_multimodal_coconut=use_multimodal_coconut,
+            num_latent_thoughts=num_latent_thoughts,
+            coconut_discount_rate=coconut_discount_rate,
+            mu=mu
+        )
+        img_f_dim = self.visual_encoder.num_features * self.num_concat  # 768 * 4 = 3072
+
+        # self.vision_language_proj = nn.Linear(img_f_dim, self.language_model.config.hidden_size)  # 3072 → 2048
+        # self.audio_language_proj = nn.Linear(self.audio_encoder.d_model, self.language_model.config.hidden_size)  # 384 → 2048
+
+        if vision_model == "eva_clip_g" and "llama" in language_model:
+            self.vision_language_proj = nn.Linear(img_f_dim, self.language_model.config.hidden_size)
+        else:
+            self.vision_language_proj = nn.Sequential(
+                nn.Linear(img_f_dim, IMG_DIM_VIT_LLAMA),
+                nn.GELU(),
+                nn.Linear(IMG_DIM_VIT_LLAMA, self.language_model.config.hidden_size)  # hidden_size = 2048
+            )
+        # ---- AUDIO DISABLED ----
+        self.audio_encoder = None
+        self.audio_language_proj = None
+
+        self.chat_template = chat_template
+        if use_grad_checkpoint_llm:
+            self.language_model.gradient_checkpointing_enable()
+
+    def encode_img(self, image):
+        device = image.device
+        # print('input size: ', image.shape)  # [batch_size, frame, 3, 224, 224]
+        with self.maybe_autocast():
+            image_embeds = self.visual_encoder(image)
+
+            image_embeds = self.ln_vision(image_embeds).to(device) # [batch_size, 1568 or 1567, 768]
+            # print('image_embeds: ', image_embeds.shape)
+
+            bs, pn, hs = image_embeds.shape
+            if self.num_concat != 1:
+                if pn % self.num_concat != 0:
+                    pad_len = (self.num_concat - (pn % self.num_concat)) % self.num_concat
+
+                    pad = torch.zeros(bs, pad_len, hs, device=image_embeds.device, dtype=image_embeds.dtype)
+                    image_embeds = torch.cat([pad, image_embeds], dim=1)
+                    pn = pn + pad_len  # update pn after padding
+
+                    # raise ValueError(f"Sequence length {pn} not divisible by num_concat {self.num_concat}")
+                image_embeds = image_embeds.view(bs, int(pn / self.num_concat), int(hs * self.num_concat))
+            inputs_language = self.vision_language_proj(image_embeds)
+            atts_language = torch.ones(inputs_language.size()[:-1], dtype=torch.long).to(device)
+
+        return inputs_language, atts_language
+
+    def encode_audio(self, audio):
+      return None, None
+
+    @classmethod
+    def from_config(cls, cfg):
+        vision_model = cfg.get("vision_model", "eva_clip_g")
+        audio_model = cfg.get("audio_model", "whisper")
+        img_size = cfg.get("image_size")
+        language_model = cfg.get("language_model")
+        drop_path_rate = cfg.get("drop_path_rate", 0)
+        use_grad_checkpoint = cfg.get("use_grad_checkpoint", False)
+        precision = cfg.get("precision", "fp16")
+        freeze_vision = cfg.get("freeze_vision", True)
+        freeze_audio = cfg.get("freeze_audio", True)
+        low_resource = cfg.get("low_resource", False)
+        prompt_template = cfg.get("prompt_template", '[INST] {} [/INST]')
+        max_txt_len = cfg.get("max_txt_len", 300)
+        end_sym = cfg.get("end_sym", '\n')
+        bits = cfg.get("bits", 8)
+        lora_r = cfg.get("lora_r", 64)
+        lora_alpha = cfg.get("lora_alpha", 16)
+        chat_template = cfg.get("chat_template", False)
+        use_grad_checkpoint_llm = cfg.get("use_grad_checkpoint_llm", False)
+        max_context_len = cfg.get("max_context_len", 3800)
+        use_coconut=cfg.get("use_coconut", False)
+        use_multimodal_coconut=cfg.get("use_multimodal_coconut", False)
+        num_latent_thoughts=cfg.get("num_latent_thoughts", 2)
+        coconut_discount_rate=cfg.get("coconut_discount_rate", 1)
+        mu=cfg.get("mu",0.3)
+
+        model = cls(
+            vision_model=vision_model,
+            audio_model=audio_model,
+            img_size=img_size,
+            drop_path_rate=drop_path_rate,
+            use_grad_checkpoint=use_grad_checkpoint,
+            precision=precision,
+            freeze_vision=freeze_vision,
+            freeze_audio=freeze_audio,
+            language_model=language_model,
+            prompt_template=prompt_template,
+            max_txt_len=max_txt_len,
+            low_resource=low_resource,
+            end_sym=end_sym,
+            lora_r=lora_r,
+            lora_alpha=lora_alpha,
+            bits=bits,
+            chat_template=chat_template,
+            use_grad_checkpoint_llm=use_grad_checkpoint_llm,
+            max_context_len=max_context_len,
+            use_coconut=use_coconut,
+            use_multimodal_coconut=use_multimodal_coconut,
+            num_latent_thoughts=num_latent_thoughts,
+            coconut_discount_rate=coconut_discount_rate,
+            mu=mu,
+        )
+
+        ckpt_path = cfg.get("ckpt", "")
+        if ckpt_path:
+            print("Load Model Checkpoint: {}".format(ckpt_path))
+            ckpt = torch.load(ckpt_path, map_location="cpu")
+
+            # ---- Remove audio weights if audio disabled ----
+            if model.audio_encoder is None:
+                remove_keys = [k for k in ckpt["model"] if "audio_" in k]
+                for k in remove_keys:
+                    ckpt["model"].pop(k)
+
+            msg = model.load_state_dict(ckpt['model'], strict=False)
+
+        return model

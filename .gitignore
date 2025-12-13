@@ -1,0 +1,24 @@
+# ===============================
+# Datasets (ScienceQA images)
+# ===============================
+OmniMod/datasets/datasets_image/ScienceQA/images/
+
+# ===============================
+# Training outputs / checkpoints
+# ===============================
+OmniMod/ImageFuse/
+
+# ===============================
+# PyTorch / training artifacts
+# ===============================
+*.pth
+*.pt
+*.ckpt
+
+# ===============================
+# Logs / caches
+# ===============================
+__pycache__/
+*.log
+wandb/
+.cache/

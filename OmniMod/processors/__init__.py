@@ -1,0 +1,30 @@
+from OmniMod.processors.base_processor import BaseProcessor
+from OmniMod.processors.blip_processors import (
+    Blip2ImageTrainProcessor,
+    Blip2ImageEvalProcessor,
+    BlipCaptionProcessor,
+)
+from OmniMod.processors.whisper_processors import WhisperAudioProcessor
+from OmniMod.processors.video_processors import VideoProcessor
+
+from OmniMod.common.registry import registry
+
+__all__ = [
+    "BaseProcessor",
+    "Blip2ImageTrainProcessor",
+    "Blip2ImageEvalProcessor",
+    "BlipCaptionProcessor",
+    'WhisperAudioProcessor',
+    'VideoProcessor',
+]
+
+
+def load_processor(name, cfg=None):
+    """
+    Example
+
+    >>> processor = load_processor("alpro_video_train", cfg=None)
+    """
+    processor = registry.get_processor_class(name).from_config(cfg)
+
+    return processor
